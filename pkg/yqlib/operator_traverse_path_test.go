@@ -133,6 +133,64 @@ var badTraversePathOperatorScenarios = []expressionScenario{
 
 var traversePathOperatorScenarios = []expressionScenario{
 	{
+		// #2454: array-indexing a variable from an empty context (after select() has
+		// filtered everything away) must not degenerate into a splat of the variable's
+		// whole contents. It should produce nothing.
+		skipDoc:     true,
+		description: "array index of a variable from an empty context is empty",
+		document:    "a: 1\n",
+		expression:  `. as $x | select(false) | $x[0]`,
+		expected:    []string{},
+	},
+	{
+		skipDoc:     true,
+		description: "string key lookup of a variable from an empty context is empty",
+		document:    "a: 1\n",
+		expression:  `. as $x | select(false) | $x["a"]`,
+		expected:    []string{},
+	},
+	{
+		skipDoc:     true,
+		description: "splat of a variable from an empty context is empty",
+		document:    "a: 1\n",
+		expression:  `. as $x | select(false) | $x[.]`,
+		expected:    []string{},
+	},
+	{
+		skipDoc:     true,
+		description: "slice of a variable from an empty context is empty",
+		document:    "- 5\n- 6\n",
+		expression:  `. as $x | select(false) | $x[1:2]`,
+		expected:    []string{},
+	},
+	{
+		skipDoc:     true,
+		description: "array index of a variable with matches is unaffected",
+		document:    "- 5\n- 6\n",
+		expression:  `. as $x | $x[0]`,
+		expected: []string{
+			"D0, P[0], (!!int)::5\n",
+		},
+	},
+	{
+		skipDoc:     true,
+		description: "string key lookup of a variable with matches is unaffected",
+		document:    "a: hello\n",
+		expression:  `. as $x | $x["a"]`,
+		expected: []string{
+			"D0, P[a], (!!str)::hello\n",
+		},
+	},
+	{
+		skipDoc:     true,
+		description: "splat of a variable with matches is unaffected",
+		document:    "- 5\n- 6\n",
+		expression:  `. as $x | [$x.[]]`,
+		expected: []string{
+			"D0, P[], (!!seq)::- 5\n- 6\n",
+		},
+	},
+	{
 		skipDoc:     true,
 		description: "strange map with key but no value",
 		document:    "!!null\n-",

@@ -104,6 +104,71 @@ var createMapOperatorScenarios = []expressionScenario{
 			"D0, P[], (!!seq)::- [{Mike: great}]\n- [{Bob: great}]\n",
 		},
 	},
+	{
+		// #2454: object construction after select() has filtered every node away
+		// must produce nothing. The literal value used to be cross-multiplied into a
+		// bogus entry from the empty context.
+		skipDoc:     true,
+		description: "object literal with a literal value after selecting everything is empty",
+		document:    "a: 1\n",
+		expression:  `. as $x | select(false) | {"k": 1}`,
+		expected:    []string{},
+	},
+	{
+		skipDoc:     true,
+		description: "object literal with a variable value after selecting everything is empty",
+		document:    "a: 1\n",
+		expression:  `. as $x | select(false) | {"k": $x}`,
+		expected:    []string{},
+	},
+	{
+		skipDoc:     true,
+		description: "object literal with literal, variable and dynamic index values after selecting everything is empty",
+		document:    "a: 1\n",
+		expression:  `. as $x | select(false) | {"k": 1, "j": $x.a, "m": $x[0]}`,
+		expected:    []string{},
+	},
+	{
+		skipDoc:     true,
+		description: "self-based object literal after selecting everything is empty",
+		document:    "a: 1\n",
+		expression:  `select(false) | {"k": .a}`,
+		expected:    []string{},
+	},
+	{
+		skipDoc:     true,
+		description: "object literal after selecting everything stays empty for every document",
+		document:    "a: 1\n---\nb: 2\n",
+		expression:  `.[] | select(false) | {"k": 1}`,
+		expected:    []string{},
+	},
+	{
+		skipDoc:     true,
+		description: "map of object literals after selecting everything is an empty array",
+		document:    "[1, 2, 3]\n",
+		expression:  `map(select(false) | {"k": .})`,
+		expected: []string{
+			"D0, P[], (!!seq)::[]\n",
+		},
+	},
+	{
+		skipDoc:     true,
+		description: "object construction with matches still resolves variables and literals",
+		document:    "a: 1\nb: 2\n",
+		expression:  `. as $x | {"k": $x.a, "l": $x.b}`,
+		expected: []string{
+			"D0, P[], (!!map)::k: 1\nl: 2\n",
+		},
+	},
+	{
+		skipDoc:     true,
+		description: "map of object literals after a partial select keeps the matches",
+		document:    "[1, 2, 3]\n",
+		expression:  `map(select(. > 1) | {"v": .})`,
+		expected: []string{
+			"D0, P[], (!!seq)::[{v: 2}, {v: 3}]\n",
+		},
+	},
 }
 
 func TestCreateMapOperatorScenarios(t *testing.T) {
