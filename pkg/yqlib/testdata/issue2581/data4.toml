@@ -1,0 +1,7 @@
+[[array]]
+
+[[array.subarray]]
+subsubarray = ["a"]
+
+[[array.subarray]]
+subsubarray = ["b"]

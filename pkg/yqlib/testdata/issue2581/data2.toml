@@ -1,0 +1,8 @@
+[[package]]
+name = "foo"
+
+[package.metadata]
+bar = "baz"
+
+[package.metadata.requires-dev]
+ohno = 1
