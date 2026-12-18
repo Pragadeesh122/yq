@@ -1,0 +1,5 @@
+arr:
+  - name: test
+    value: "5"
+  - name: test2
+    value: "10"
