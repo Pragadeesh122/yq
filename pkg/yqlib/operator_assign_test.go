@@ -121,6 +121,16 @@ var assignOperatorScenarios = []expressionScenario{
 		},
 	},
 	{
+		skipDoc:        true,
+		description:    "Overwrite value with an undefined field",
+		subdescription: "Assigning from a field that does not exist overwrites the value with `null` (matching `jq`).",
+		document:       `{a: apple, b: 2}`,
+		expression:     `.a = .c`,
+		expected: []string{
+			"D0, P[], (!!map)::{a: null, b: 2}\n",
+		},
+	},
+	{
 		description: "Updated multiple paths",
 		document:    `{a: fieldA, b: fieldB, c: fieldC}`,
 		expression:  `(.a, .c) = "potato"`,
