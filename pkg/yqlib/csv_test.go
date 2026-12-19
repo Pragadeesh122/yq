@@ -35,6 +35,26 @@ Gary	1	true	168.8
 Samantha's Rabbit	2	false	-188.8
 `
 
+const csvBareQuote = `Code,Name
+1010,Caramel "Tradition"
+`
+
+const tsvBareQuote = "Code\tName\n1010\tCaramel \"Tradition\"\n"
+
+const expectedYamlFromBareQuote = `- Code: 1010
+  Name: Caramel "Tradition"
+`
+
+const csvProperlyQuoted = `Code,Name
+1010,"a ""quoted-field"""
+`
+
+const expectedYamlFromProperlyQuoted = `- Code: 1010
+  Name: a "quoted-field"
+`
+
+const bareQuoteError = `bad file 'sample.yml': parse error on line 2, column 14: bare " in non-quoted-field`
+
 const expectedYamlFromCSV = `- name: Gary
   numberOfCats: 1
   likesApples: true
@@ -222,6 +242,44 @@ var csvScenarios = []formatScenario{
 		expression:   `(.[] | select(.name == "Gary") | .numberOfCats) = 3`,
 		scenarioType: "roundtrip-csv",
 	},
+	{
+		description:    "Parse CSV with a bare quote in a non-quoted field",
+		subdescription: "By default the csv reader is lenient (encoding/csv LazyQuotes): a bare double quote inside an unquoted field is kept as-is. Use the --csv-strict-quotes flag to restore the old behaviour that rejects this input.",
+		skipDoc:        true,
+		input:          csvBareQuote,
+		expected:       expectedYamlFromBareQuote,
+		scenarioType:   "decode-csv",
+	},
+	{
+		description:    "Parse TSV with a bare quote in a non-quoted field",
+		subdescription: "tsv shares the csv reader, so it is lenient by default too. Use the --tsv-strict-quotes flag to restore the old behaviour that rejects this input.",
+		skipDoc:        true,
+		input:          tsvBareQuote,
+		expected:       expectedYamlFromBareQuote,
+		scenarioType:   "decode-tsv-object",
+	},
+	{
+		description:  "Parse CSV with a properly quoted field containing quotes",
+		skipDoc:      true,
+		input:        csvProperlyQuoted,
+		expected:     expectedYamlFromProperlyQuoted,
+		scenarioType: "decode-csv",
+	},
+	{
+		description:    "Strict quotes rejects a bare quote in a non-quoted field",
+		subdescription: "The --csv-strict-quotes flag (and --tsv-strict-quotes for tsv) restores the strict encoding/csv quoting rules, rejecting the bare double quote again.",
+		skipDoc:        true,
+		input:          csvBareQuote,
+		expectedError:  bareQuoteError,
+		scenarioType:   "decode-csv-strict-quotes",
+	},
+	{
+		description:  "Strict quotes still accepts properly quoted fields",
+		skipDoc:      true,
+		input:        csvProperlyQuoted,
+		expected:     expectedYamlFromProperlyQuoted,
+		scenarioType: "decode-csv-strict-quotes-ok",
+	},
 }
 
 func testCSVScenario(t *testing.T, s formatScenario) {
@@ -238,6 +296,15 @@ func testCSVScenario(t *testing.T, s formatScenario) {
 		test.AssertResultWithContext(t, s.expected, mustProcessFormatScenario(s, NewCSVObjectDecoder(ConfiguredTsvPreferences), NewYamlEncoder(ConfiguredYamlPreferences)), s.description)
 	case "roundtrip-csv":
 		test.AssertResultWithContext(t, s.expected, mustProcessFormatScenario(s, NewCSVObjectDecoder(ConfiguredCsvPreferences), NewCsvEncoder(ConfiguredCsvPreferences)), s.description)
+	case "decode-csv-strict-quotes":
+		result, err := processFormatScenario(s, NewCSVObjectDecoder(CsvPreferences{Separator: ',', AutoParse: true, StrictQuotes: true}), NewYamlEncoder(ConfiguredYamlPreferences))
+		if err == nil {
+			t.Errorf("Expected error '%v' but it worked: %v", s.expectedError, result)
+		} else {
+			test.AssertResultComplexWithContext(t, s.expectedError, err.Error(), s.description)
+		}
+	case "decode-csv-strict-quotes-ok":
+		test.AssertResultWithContext(t, s.expected, mustProcessFormatScenario(s, NewCSVObjectDecoder(CsvPreferences{Separator: ',', AutoParse: true, StrictQuotes: true}), NewYamlEncoder(ConfiguredYamlPreferences)), s.description)
 	default:
 		panic(fmt.Sprintf("unhandled scenario type %q", s.scenarioType))
 	}
@@ -379,7 +446,6 @@ func documentCSVScenario(_ *testing.T, w *bufio.Writer, i interface{}) {
 		documentCSVDecodeObjectScenario(w, s, "tsv")
 	case "roundtrip-csv":
 		documentCSVRoundTripScenario(w, s, "csv")
-
 	default:
 		panic(fmt.Sprintf("unhandled scenario type %q", s.scenarioType))
 	}

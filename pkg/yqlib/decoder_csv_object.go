@@ -25,6 +25,7 @@ func (dec *csvObjectDecoder) Init(reader io.Reader) error {
 	log.Debugf("Detected encoding: %s\n", enc)
 	dec.reader = *csv.NewReader(cleanReader)
 	dec.reader.Comma = dec.prefs.Separator
+	dec.reader.LazyQuotes = !dec.prefs.StrictQuotes
 	dec.finished = false
 	return nil
 }
