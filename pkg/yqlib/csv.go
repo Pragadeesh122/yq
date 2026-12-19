@@ -1,8 +1,9 @@
 package yqlib
 
 type CsvPreferences struct {
-	Separator rune
-	AutoParse bool
+	Separator    rune
+	AutoParse    bool
+	StrictQuotes bool
 }
 
 func NewDefaultCsvPreferences() CsvPreferences {

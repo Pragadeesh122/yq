@@ -142,8 +142,10 @@ yq -P -oy sample.json
 
 	rootCmd.PersistentFlags().BoolVar(&yqlib.ConfiguredCsvPreferences.AutoParse, "csv-auto-parse", yqlib.ConfiguredCsvPreferences.AutoParse, "parse CSV YAML/JSON values")
 	rootCmd.PersistentFlags().Var(newRuneVar(&yqlib.ConfiguredCsvPreferences.Separator), "csv-separator", "CSV Separator character")
+	rootCmd.PersistentFlags().BoolVar(&yqlib.ConfiguredCsvPreferences.StrictQuotes, "csv-strict-quotes", yqlib.ConfiguredCsvPreferences.StrictQuotes, "enforce strict CSV quoting rules, rejecting bare \" in non-quoted fields")
 
 	rootCmd.PersistentFlags().BoolVar(&yqlib.ConfiguredTsvPreferences.AutoParse, "tsv-auto-parse", yqlib.ConfiguredTsvPreferences.AutoParse, "parse TSV YAML/JSON values")
+	rootCmd.PersistentFlags().BoolVar(&yqlib.ConfiguredTsvPreferences.StrictQuotes, "tsv-strict-quotes", yqlib.ConfiguredTsvPreferences.StrictQuotes, "enforce strict TSV quoting rules, rejecting bare \" in non-quoted fields")
 
 	rootCmd.PersistentFlags().StringVar(&yqlib.ConfiguredLuaPreferences.DocPrefix, "lua-prefix", yqlib.ConfiguredLuaPreferences.DocPrefix, "prefix")
 	if err = rootCmd.RegisterFlagCompletionFunc("lua-prefix", cobra.NoFileCompletions); err != nil {
