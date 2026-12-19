@@ -1,0 +1,69 @@
+devices:
+  device_a:
+    name: Device A
+    target: target-one
+    firmware: initramfs-kernel.bin
+  device_b:
+    name: Device B
+    target: target-two
+    firmware: initramfs.itb
+  device_c:
+    name: Device C
+    target: target-one
+    firmware: squashfs-factory.img.gz
+    snapshots_only: true
+  device_d:
+    name: Device D
+    target: target-three
+    firmware: initramfs-kernel.bin
+  device_e:
+    name: Device E
+    target: target-two
+    firmware: initramfs-recovery.itb
+    snapshots_only: true
+  device_f:
+    name: Device F
+    target: target-four
+    firmware: initramfs-kernel.bin
+labs:
+  lab_alpha:
+    proxy: proxy-alpha
+    maintainers: "@alpha"
+    devices:
+      - device_a
+      - device_b
+      - device_c
+    developers:
+      - alpha
+  lab_beta:
+    proxy: proxy-beta
+    maintainers: "@beta"
+    devices:
+      - device_c
+      - device_d
+    developers:
+      - beta
+  lab_gamma:
+    proxy: proxy-gamma
+    maintainers: "@gamma"
+    devices:
+      - device_e
+    developers:
+      - gamma
+  lab_delta:
+    proxy: proxy-delta
+    maintainers: "@delta"
+    devices:
+      - device_f
+      - device_b
+    developers:
+      - delta
+developers:
+  alpha:
+    sshkey: ssh-ed25519 AAAA-alpha
+  beta:
+    sshkey: ssh-ed25519 AAAA-beta
+  gamma:
+    sshkey: ssh-ed25519 AAAA-gamma
+  delta:
+    sshkey: ssh-ed25519 AAAA-delta
