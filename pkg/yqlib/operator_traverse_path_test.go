@@ -675,6 +675,64 @@ var traversePathOperatorScenarios = []expressionScenario{
 		expression:    ". = (.x = 1)",
 		expectedError: "alias cycle detected",
 	},
+	{
+		// upstream issue 2454: with no matching nodes the index expression
+		// degenerates and splats context-independent operands; indexing a
+		// variable from an empty context must produce nothing.
+		skipDoc:     true,
+		description: "array index of variable from empty context is empty",
+		document:    "- 5\n- 6\n",
+		expression:  `. as $x | select(false) | $x[0]`,
+		expected:    []string{},
+	},
+	{
+		skipDoc:     true,
+		description: "map key of variable from empty context is empty",
+		document:    "a: hello\n",
+		expression:  `. as $x | select(false) | $x["a"]`,
+		expected:    []string{},
+	},
+	{
+		skipDoc:     true,
+		description: "dynamic index of variable from empty context must not splat",
+		document:    "- 5\n- 6\n",
+		expression:  `. as $x | select(false) | $x[.]`,
+		expected:    []string{},
+	},
+	{
+		skipDoc:     true,
+		description: "slice of variable from empty context is empty",
+		document:    "- 5\n- 6\n",
+		expression:  `. as $x | select(false) | $x[1:2]`,
+		expected:    []string{},
+	},
+	{
+		skipDoc:     true,
+		description: "array index of variable with matches is unaffected",
+		document:    "- 5\n- 6\n",
+		expression:  `. as $x | $x[0]`,
+		expected: []string{
+			"D0, P[0], (!!int)::5\n",
+		},
+	},
+	{
+		skipDoc:     true,
+		description: "map key of variable with matches is unaffected",
+		document:    "a: hello\n",
+		expression:  `. as $x | $x["a"]`,
+		expected: []string{
+			"D0, P[a], (!!str)::hello\n",
+		},
+	},
+	{
+		skipDoc:     true,
+		description: "splat of variable with matches is unaffected",
+		document:    "- 5\n- 6\n",
+		expression:  `. as $x | [$x.[]]`,
+		expected: []string{
+			"D0, P[], (!!seq)::- 5\n- 6\n",
+		},
+	},
 }
 
 func TestTraversePathOperatorScenarios(t *testing.T) {

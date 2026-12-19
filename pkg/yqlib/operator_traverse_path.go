@@ -98,6 +98,12 @@ func traverseArrayOperator(d *dataTreeNavigator, context Context, expressionNode
 
 	log.Debugf("--traverseArrayOperator")
 
+	if context.MatchingNodes.Len() == 0 {
+		// nothing to traverse: bail out before the index expression can degenerate
+		// into a splat of context-independent operands (see #2454).
+		return context.ChildContext(list.New()), nil
+	}
+
 	if expressionNode.RHS != nil && expressionNode.RHS.RHS != nil && expressionNode.RHS.RHS.Operation.OperationType == createMapOpType {
 		lhsContext, err := d.GetMatchingNodes(context, expressionNode.LHS)
 		if err != nil {

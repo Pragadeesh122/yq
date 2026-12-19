@@ -23,11 +23,13 @@ func createMapOperator(d *dataTreeNavigator, context Context, expressionNode *Ex
 			sequences.PushBack(sequenceNode)
 		}
 	} else {
-		sequenceNode, err := sequenceFor(d, context, nil, expressionNode)
-		if err != nil {
-			return Context{}, err
-		}
-		sequences.PushBack(sequenceNode)
+		// no matching nodes: do not evaluate the key/value expressions, otherwise
+		// context-independent expressions (variables, literals, dynamic traversals)
+		// conjure map entries out of nothing (see #2454). Emit the same shape as a
+		// matching node with no pairs so that nothing is collected downstream.
+		emptyInnerList := listToNodeSeq(list.New())
+		emptyInnerList.Style = FlowStyle
+		sequences.PushBack(emptyInnerList)
 	}
 
 	node := listToNodeSeq(sequences)
