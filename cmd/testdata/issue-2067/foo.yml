@@ -1,0 +1,12 @@
+build: no
+data:
+  test.yaml: |
+    a: b
+    type: plain
+    ---
+    c: d
+    type: juicy
+    ---
+    e: f
+    type: greenish
+

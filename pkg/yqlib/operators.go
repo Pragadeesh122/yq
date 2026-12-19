@@ -75,6 +75,12 @@ func resultsForRHS(d *dataTreeNavigator, context Context, lhsCandidate *Candidat
 		return err
 	}
 
+	coalesced, err := coalesceDecodedGroups(rhs)
+	if err != nil {
+		return err
+	}
+	rhs.MatchingNodes = coalesced
+
 	if prefs.CalcWhenEmpty && rhs.MatchingNodes.Len() == 0 {
 		resultCandidate, err := prefs.Calculation(d, context, lhsCandidate, nil)
 		if err != nil {

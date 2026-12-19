@@ -2,7 +2,9 @@ package yqlib
 
 import (
 	"container/list"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -41,13 +43,33 @@ func envOperator(_ *dataTreeNavigator, context Context, expressionNode *Expressi
 		if err := decoder.Init(strings.NewReader(rawValue)); err != nil {
 			return Context{}, err
 		}
-		var err error
-		node, err = decoder.Decode()
 
-		if err != nil {
-			return Context{}, err
+		var groupNodes []*CandidateNode
+		var lastNode *CandidateNode
+		for {
+			decoded, err := decoder.Decode()
+			if errors.Is(err, io.EOF) {
+				if len(groupNodes) == 0 {
+					return Context{}, err
+				}
+				break
+			} else if err != nil {
+				return Context{}, err
+			}
+			lastNode = decoded
+			groupNodes = append(groupNodes, decoded)
 		}
 
+		if len(groupNodes) > 1 {
+			var results = list.New()
+			for _, doc := range groupNodes {
+				results.PushBack(doc)
+			}
+			markMultiDocGroup(context, groupNodes)
+			return context.ChildContext(results), nil
+		}
+
+		node = lastNode
 	}
 	log.Debugf("ENV tag: %v", node.Tag)
 	log.Debugf("ENV value: %v", node.Value)
