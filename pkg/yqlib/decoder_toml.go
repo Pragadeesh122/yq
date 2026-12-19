@@ -21,6 +21,7 @@ type tomlDecoder struct {
 	rootMap          *CandidateNode
 	pendingComments  []string // Head comments collected from Comment nodes
 	firstContentSeen bool     // Track if we've processed the first non-comment node
+	tableOrder       int      // Definition-order counter for table / array-table headers
 }
 
 func NewTomlDecoder() Decoder {
@@ -44,8 +45,53 @@ func (dec *tomlDecoder) Init(reader io.Reader) error {
 	}
 	dec.pendingComments = make([]string, 0)
 	dec.firstContentSeen = false
+	dec.tableOrder = 0
 	dec.finished = false
 	return nil
+}
+
+// tomlOrderTagBase is the EncodeHint value from which a table node stores its
+// TOML definition order. EncodeHint values below this (EncodeHintDefault,
+// EncodeHintSeparateBlock, EncodeHintInline) are reserved for the inline /
+// block representation hints shared with other format encoders, so a tagged
+// table never collides with them. The TOML encoder reads the order back out of
+// EncodeHint to re-emit table sections in the order the document defined them
+// (issue #2853) instead of collapsing every sub-table under its parent.
+const tomlOrderTagBase = EncodeHint(8)
+
+// tagTomlTableOrder records the definition order of a table / array-table
+// header on the node so the encoder can recover it later. It reuses the
+// EncodeHint field, which the TOML encoder only ever compares against
+// EncodeHintInline, so a value at or above tomlOrderTagBase keeps the node
+// classified as a separate (non-inline) table.
+func tagTomlTableOrder(node *CandidateNode, order int) {
+	node.EncodeHint = tomlOrderTagBase + EncodeHint(order)
+}
+
+// nextTableOrder returns the next definition-order value for a table header and
+// advances the counter. Tables are processed in document order, so the returned
+// values match the order the headers appear in the source.
+func (dec *tomlDecoder) nextTableOrder() int {
+	order := dec.tableOrder
+	dec.tableOrder++
+	return order
+}
+
+// tagArrayTableOrder records the definition order on the array-of-tables
+// sequence node reached by path. Existing entries keep the order of the first
+// header so repeated [[path]] declarations do not move the group.
+func (dec *tomlDecoder) tagArrayTableOrder(c Context, path []interface{}) {
+	readOp := createTraversalTree(path, traversePreferences{DontAutoCreate: true, DontFollowAlias: true}, false)
+	resultContext, err := dec.d.GetMatchingNodes(c, readOp)
+	if err != nil {
+		return
+	}
+	for el := resultContext.MatchingNodes.Front(); el != nil; el = el.Next() {
+		node := el.Value.(*CandidateNode)
+		if node.Kind == SequenceNode && !isTomlOrderedTable(node) {
+			tagTomlTableOrder(node, dec.nextTableOrder())
+		}
+	}
 }
 
 func (dec *tomlDecoder) attachOrphanedCommentsToNode(tableNodeValue *CandidateNode) {
@@ -356,6 +402,8 @@ func (dec *tomlDecoder) processTable(currentNode *toml.Node) (bool, error) {
 		EncodeHint: EncodeHintSeparateBlock,
 	}
 
+	tagTomlTableOrder(tableNodeValue, dec.nextTableOrder())
+
 	// Attach pending head comments to the table
 	if len(dec.pendingComments) > 0 {
 		tableNodeValue.HeadComment = strings.Join(dec.pendingComments, "\n")
@@ -508,6 +556,9 @@ func (dec *tomlDecoder) processArrayTable(currentNode *toml.Node) (bool, error) 
 
 	// += function
 	err = dec.arrayAppend(c, fullPath, tableNodeValue)
+	if err == nil {
+		dec.tagArrayTableOrder(c, fullPath)
+	}
 
 	return runAgainstCurrentExp, err
 }
