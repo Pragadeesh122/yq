@@ -675,6 +675,47 @@ var traversePathOperatorScenarios = []expressionScenario{
 		expression:    ". = (.x = 1)",
 		expectedError: "alias cycle detected",
 	},
+	{
+		// upstream issue 2454: the reporter builds an object whose values are
+		// dynamic array-index traversals of variables (`$devices[.]`,
+		// `$labs[$lab]`). When select() filters every node away, the object
+		// construction runs on an empty context; the index expression must not
+		// be evaluated (and must not degenerate into a splat of the variable),
+		// so nothing is produced. The empty-context guard in createMapOperator
+		// is what prevents the runaway cross-product here.
+		skipDoc:     true,
+		description: "dynamic index of variable as object value from empty context produces nothing",
+		document:    "- 5\n- 6\n",
+		expression:  `. as $x | select(false) | {"k": $x[.]}`,
+		expected:    []string{},
+	},
+	{
+		skipDoc:     true,
+		description: "array index of variable with matches is unaffected",
+		document:    "- 5\n- 6\n",
+		expression:  `. as $x | $x[0]`,
+		expected: []string{
+			"D0, P[0], (!!int)::5\n",
+		},
+	},
+	{
+		skipDoc:     true,
+		description: "map key of variable with matches is unaffected",
+		document:    "a: hello\n",
+		expression:  `. as $x | $x["a"]`,
+		expected: []string{
+			"D0, P[a], (!!str)::hello\n",
+		},
+	},
+	{
+		skipDoc:     true,
+		description: "splat of variable with matches is unaffected",
+		document:    "- 5\n- 6\n",
+		expression:  `. as $x | [$x.[]]`,
+		expected: []string{
+			"D0, P[], (!!seq)::- 5\n- 6\n",
+		},
+	},
 }
 
 func TestTraversePathOperatorScenarios(t *testing.T) {
