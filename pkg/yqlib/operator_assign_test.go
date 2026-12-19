@@ -121,6 +121,16 @@ var assignOperatorScenarios = []expressionScenario{
 		},
 	},
 	{
+		skipDoc:        true,
+		description:    "Overwrite value with an undefined field",
+		subdescription: "Assigning from a field that does not exist overwrites the value with `null` (matching `jq`). Use a `has`-guarded rhs (e.g. `.a = (select(has(\"c\")) | .c)`) to keep the old value when the field is missing.",
+		document:       `{a: apple, b: 2}`,
+		expression:     `.a = .c`,
+		expected: []string{
+			"D0, P[], (!!map)::{a: null, b: 2}\n",
+		},
+	},
+	{
 		description: "Updated multiple paths",
 		document:    `{a: fieldA, b: fieldB, c: fieldC}`,
 		expression:  `(.a, .c) = "potato"`,
@@ -254,4 +264,90 @@ func TestAssignOperatorScenarios(t *testing.T) {
 		testScenario(t, &tt)
 	}
 	documentOperatorScenarios(t, "assign-update", assignOperatorScenarios)
+}
+
+// TestAssignNullOnMissingRhsScenarios pins the blast radius of the #2318 fix:
+// only a plain `.lhs = .missing` writes null. Compound operators (+=, *=, -=)
+// must keep the historic no-op when their calculation matches nothing, and an
+// assignment whose lhs matches nothing must not evaluate an erroring or
+// side-effecting rhs.
+var assignNullOnMissingRhsScenarios = []expressionScenario{
+	{
+		skipDoc:     true,
+		description: "multiply-assign from a missing field leaves the value untouched",
+		document:    `{a: {x: 1}}`,
+		expression:  `.a *= .b`,
+		expected: []string{
+			"D0, P[], (!!map)::{a: {x: 1}}\n",
+		},
+	},
+	{
+		skipDoc:     true,
+		description: "subtract-assign from a missing field leaves the value untouched",
+		document:    `{a: 4}`,
+		expression:  `.a -= .b`,
+		expected: []string{
+			"D0, P[], (!!map)::{a: 4}\n",
+		},
+	},
+	{
+		skipDoc:     true,
+		description: "multiply-assign with the n flag from a missing field leaves the value untouched",
+		document:    `{a: 1}`,
+		expression:  `.a *=n .b`,
+		expected: []string{
+			"D0, P[], (!!map)::{a: 1}\n",
+		},
+	},
+	{
+		skipDoc:     true,
+		description: "multiply-assign with an existing field still merges",
+		document:    `{a: {x: 1}, b: {y: 2}}`,
+		expression:  `.a *= .b`,
+		expected: []string{
+			"D0, P[], (!!map)::{a: {x: 1, y: 2}, b: {y: 2}}\n",
+		},
+	},
+	{
+		skipDoc:     true,
+		description: "subtract-assign with an existing field still subtracts",
+		document:    `{a: 4, b: 1}`,
+		expression:  `.a -= .b`,
+		expected: []string{
+			"D0, P[], (!!map)::{a: 3, b: 1}\n",
+		},
+	},
+	{
+		skipDoc:     true,
+		description: "assigning into an empty sequence does not run an erroring rhs",
+		document:    `{a: [], b: null}`,
+		expression:  `.a[] = error("boom")`,
+		expected: []string{
+			"D0, P[], (!!map)::{a: [], b: null}\n",
+		},
+	},
+	{
+		skipDoc:     true,
+		description: "assigning into an empty sequence does not run a side-effecting rhs",
+		document:    `{a: [], b: null}`,
+		expression:  `.a[] = (.b = "x")`,
+		expected: []string{
+			"D0, P[], (!!map)::{a: [], b: null}\n",
+		},
+	},
+	{
+		skipDoc:     true,
+		description: "update-assign from a missing field is still a no-op",
+		document:    `{foo: abc}`,
+		expression:  `.foo |= .bar`,
+		expected: []string{
+			"D0, P[], (!!map)::{foo: abc}\n",
+		},
+	},
+}
+
+func TestAssignNullOnMissingRhsScenarios(t *testing.T) {
+	for _, tt := range assignNullOnMissingRhsScenarios {
+		testScenario(t, &tt)
+	}
 }

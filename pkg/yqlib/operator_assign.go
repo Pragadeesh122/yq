@@ -4,10 +4,28 @@ type assignPreferences struct {
 	DontOverWriteAnchor bool
 	OnlyWriteNull       bool
 	ClobberCustomTags   bool
+	// DontNullOnEmptyRhs suppresses the "assign from a field that matches
+	// nothing writes null" behaviour. It is set for the assignment that
+	// compoundAssignFunction synthesises for compound operators (+=, *=, -=
+	// etc.), so those keep the historic no-op when their calculation matches
+	// nothing (e.g. `.a *= .b` with a missing `.b`).
+	DontNullOnEmptyRhs bool
+}
+
+func nullCandidate() *CandidateNode {
+	return createScalarNode(nil, "null")
 }
 
 func assignUpdateFunc(prefs assignPreferences) crossFunctionCalculation {
 	return func(_ *dataTreeNavigator, _ Context, lhs *CandidateNode, rhs *CandidateNode) (*CandidateNode, error) {
+		if lhs == nil {
+			return nil, nil
+		}
+		// when the rhs matches nothing (e.g. assigning from a missing field),
+		// overwrite the lhs with null rather than silently leaving the old value in place.
+		if rhs == nil {
+			rhs = nullCandidate()
+		}
 		if !prefs.OnlyWriteNull || lhs.Tag == "!!null" {
 			lhs.UpdateFrom(rhs, prefs)
 		}
@@ -41,7 +59,15 @@ func assignUpdateOperator(d *dataTreeNavigator, context Context, expressionNode 
 
 	if !expressionNode.Operation.UpdateAssign {
 		// this works because we already ran against LHS with an editable context.
-		_, err := crossFunction(d, context.ReadOnlyClone(), expressionNode, assignUpdateFunc(prefs), false)
+		// RhsCalcWhenEmpty lets a plain `.lhs = .missing` assignment overwrite the
+		// lhs with null (issue #2318). CalcWhenEmpty (the empty-LHS branch) stays
+		// off so an empty lhs still short-circuits without evaluating a
+		// side-effecting or erroring rhs.
+		crossPrefs := crossFunctionPreferences{
+			RhsCalcWhenEmpty: !prefs.DontNullOnEmptyRhs,
+			Calculation:      assignUpdateFunc(prefs),
+		}
+		_, err := crossFunctionWithPrefs(d, context.ReadOnlyClone(), expressionNode, crossPrefs)
 		return context, err
 	}
 

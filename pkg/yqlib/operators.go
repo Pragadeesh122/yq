@@ -32,6 +32,11 @@ func compoundAssignFunction(d *dataTreeNavigator, context Context, expressionNod
 		prefs.ClobberCustomTags = typedPref.AssignPrefs.ClobberCustomTags
 	}
 
+	// the calculation (e.g. .a * .b) produces no match when the rhs field is
+	// missing; the synthesised assignment must then leave the lhs untouched
+	// rather than null it out (unlike a plain `.lhs = .missing` assignment).
+	prefs.DontNullOnEmptyRhs = true
+
 	assignmentOp := &Operation{OperationType: assignOpType, Preferences: prefs}
 
 	for el := lhs.MatchingNodes.Front(); el != nil; el = el.Next() {
@@ -75,7 +80,7 @@ func resultsForRHS(d *dataTreeNavigator, context Context, lhsCandidate *Candidat
 		return err
 	}
 
-	if prefs.CalcWhenEmpty && rhs.MatchingNodes.Len() == 0 {
+	if (prefs.CalcWhenEmpty || prefs.RhsCalcWhenEmpty) && rhs.MatchingNodes.Len() == 0 {
 		resultCandidate, err := prefs.Calculation(d, context, lhsCandidate, nil)
 		if err != nil {
 			return err
@@ -103,7 +108,16 @@ func resultsForRHS(d *dataTreeNavigator, context Context, lhsCandidate *Candidat
 }
 
 type crossFunctionPreferences struct {
+	// CalcWhenEmpty enables the empty-LHS branch (see doCrossFunc): when the
+	// context has matches but the LHS matches nothing, the RHS is still
+	// calculated (with a nil LHS).
 	CalcWhenEmpty bool
+	// RhsCalcWhenEmpty enables the empty-RHS branch (see resultsForRHS): when
+	// the RHS matches nothing, the calculation still runs (with a nil RHS).
+	// Kept separate from CalcWhenEmpty so operators (e.g. plain assign) can
+	// opt into null-writing on an empty RHS without evaluating a side-effecting
+	// or erroring RHS against an empty LHS.
+	RhsCalcWhenEmpty bool
 	// if this returns a result node,
 	// we wont bother calculating the RHS
 	LhsResultValue func(*CandidateNode) (*CandidateNode, error)
@@ -138,7 +152,7 @@ func doCrossFunc(d *dataTreeNavigator, context Context, expressionNode *Expressi
 }
 
 func crossFunction(d *dataTreeNavigator, context Context, expressionNode *ExpressionNode, calculation crossFunctionCalculation, calcWhenEmpty bool) (Context, error) {
-	prefs := crossFunctionPreferences{CalcWhenEmpty: calcWhenEmpty, Calculation: calculation}
+	prefs := crossFunctionPreferences{CalcWhenEmpty: calcWhenEmpty, RhsCalcWhenEmpty: calcWhenEmpty, Calculation: calculation}
 	return crossFunctionWithPrefs(d, context, expressionNode, prefs)
 }
 
