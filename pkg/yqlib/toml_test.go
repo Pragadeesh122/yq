@@ -1045,6 +1045,284 @@ did = ["did"]
 	test.AssertResultWithContext(t, scenario.expected, mustProcessFormatScenario(scenario, NewJSONDecoder(), NewTomlEncoder()), scenario.description)
 }
 
+// ---- TOML table definition order (upstream issue 2853) ----
+//
+// Tables must be emitted in the order the document defines them, even when a
+// sub-table is declared after unrelated sibling tables.
+
+// tables are declared [dependencies], the three [target.*] tables, and finally
+// [dependencies.clap] - a sub-table of [dependencies] defined last.
+var tomlInterleavedSubTables = `[dependencies]
+crossterm = { version = "0.29.0", features = ["serde"] }
+dirs = "6"
+libc = "0.2.*"
+
+[target."cfg(not(all(windows, target_arch = \"x86\", target_env = \"gnu\")))".dependencies]
+# if ssl feature is enabled compilation will fail on arm-unknown-linux-gnueabihf and i686-pc-windows-gnu
+git2 = { version = "0.20", optional = true, default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+users = { version = "0.12", package = "uzers" }
+xattr = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61.3", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Memory"] }
+
+[dependencies.clap]
+features = ["derive", "wrap_help"]
+version = "4.5.*"
+`
+
+// same data as tomlInterleavedSubTables, already laid out in tree order.
+var tomlCanonicalSubTables = `[dependencies]
+crossterm = { version = "0.29.0", features = ["serde"] }
+dirs = "6"
+libc = "0.2.*"
+
+[dependencies.clap]
+features = ["derive", "wrap_help"]
+version = "4.5.*"
+
+[target."cfg(not(all(windows, target_arch = \"x86\", target_env = \"gnu\")))".dependencies]
+git2 = { version = "0.20", optional = true, default-features = false }
+
+[target."cfg(unix)".dependencies]
+users = { version = "0.12", package = "uzers" }
+xattr = "1"
+
+[target."cfg(windows)".dependencies]
+windows = { version = "0.61.3", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Memory"] }
+`
+
+var tomlInterleavedRootExample = `[a]
+x = 1
+
+[b]
+y = 2
+
+[a.c]
+z = 3
+`
+
+var tomlInterleavedNestedExample = `[a.b]
+x = 1
+
+[c]
+y = 2
+
+[a.b.d]
+z = 3
+`
+
+func TestTomlTableOrderFollowsDocumentOrder(t *testing.T) {
+	scenario := formatScenario{
+		description: "Encode: sub-table defined after sibling tables keeps its definition position",
+		input:       tomlInterleavedSubTables,
+		expected: `[dependencies]
+crossterm = { version = "0.29.0", features = ["serde"] }
+dirs = "6"
+libc = "0.2.*"
+
+[target."cfg(not(all(windows, target_arch = \"x86\", target_env = \"gnu\")))".dependencies]
+# if ssl feature is enabled compilation will fail on arm-unknown-linux-gnueabihf and i686-pc-windows-gnu
+git2 = { version = "0.20", optional = true, default-features = false }
+
+[target."cfg(unix)".dependencies]
+users = { version = "0.12", package = "uzers" }
+xattr = "1"
+
+[target."cfg(windows)".dependencies]
+windows = { version = "0.61.3", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Memory"] }
+
+[dependencies.clap]
+features = ["derive", "wrap_help"]
+version = "4.5.*"
+`,
+	}
+
+	test.AssertResultWithContext(t, scenario.expected, mustProcessFormatScenario(scenario, NewTomlDecoder(), NewTomlEncoder()), scenario.description)
+}
+
+func TestTomlMinimalInterleavedRootTableOrder(t *testing.T) {
+	scenario := formatScenario{
+		description: "Encode: sub-table [a.c] defined after sibling [b] stays after it",
+		input:       tomlInterleavedRootExample,
+		expected: `[a]
+x = 1
+
+[b]
+y = 2
+
+[a.c]
+z = 3
+`,
+	}
+
+	test.AssertResultWithContext(t, scenario.expected, mustProcessFormatScenario(scenario, NewTomlDecoder(), NewTomlEncoder()), scenario.description)
+}
+
+func TestTomlMinimalInterleavedNestedTableOrder(t *testing.T) {
+	scenario := formatScenario{
+		description: "Encode: nested sub-table [a.b.d] defined after sibling [c] stays after it",
+		input:       tomlInterleavedNestedExample,
+		expected: `[a.b]
+x = 1
+
+[c]
+y = 2
+
+[a.b.d]
+z = 3
+`,
+	}
+
+	test.AssertResultWithContext(t, scenario.expected, mustProcessFormatScenario(scenario, NewTomlDecoder(), NewTomlEncoder()), scenario.description)
+}
+
+func TestTomlCanonicalTableOrderPreserved(t *testing.T) {
+	scenario := formatScenario{
+		description: "Encode: a file already laid out in tree order round-trips untouched",
+		input:       tomlCanonicalSubTables,
+		expected:    tomlCanonicalSubTables,
+	}
+
+	test.AssertResultWithContext(t, scenario.expected, mustProcessFormatScenario(scenario, NewTomlDecoder(), NewTomlEncoder()), scenario.description)
+}
+
+func TestTomlInlineTableHeadCommentKept(t *testing.T) {
+	output := mustProcessFormatScenario(formatScenario{input: tomlInterleavedSubTables}, NewTomlDecoder(), NewTomlEncoder())
+	if !strings.Contains(output, "# if ssl feature is enabled compilation will fail on arm-unknown-linux-gnueabihf and i686-pc-windows-gnu") {
+		t.Errorf("head comment before inline table value was dropped\nfull output:\n%s", output)
+	}
+}
+
+func TestTomlBlankLineBeforeTableHeaders(t *testing.T) {
+	output := mustProcessFormatScenario(formatScenario{input: tomlInterleavedSubTables}, NewTomlDecoder(), NewTomlEncoder())
+	lines := strings.Split(output, "\n")
+	firstHeader := -1
+	for i, line := range lines {
+		if strings.HasPrefix(strings.TrimSpace(line), "[") {
+			firstHeader = i
+			break
+		}
+	}
+	if firstHeader == -1 {
+		t.Fatalf("no table headers found in output:\n%s", output)
+	}
+	for i := firstHeader + 1; i < len(lines); i++ {
+		if strings.HasPrefix(strings.TrimSpace(lines[i]), "[") && strings.TrimSpace(lines[i-1]) != "" {
+			t.Errorf("expected a blank line before table header on line %d: %q (previous line %q)\nfull output:\n%s", i, lines[i], lines[i-1], output)
+		}
+	}
+}
+
+func TestTomlRoundTripKeepsAllValues(t *testing.T) {
+	output := mustProcessFormatScenario(formatScenario{input: tomlInterleavedSubTables}, NewTomlDecoder(), NewTomlEncoder())
+	for _, want := range []string{
+		`crossterm = { version = "0.29.0", features = ["serde"] }`,
+		`dirs = "6"`,
+		`libc = "0.2.*"`,
+		`git2 = { version = "0.20", optional = true, default-features = false }`,
+		`users = { version = "0.12", package = "uzers" }`,
+		`xattr = "1"`,
+		`Win32_System_Memory`,
+		`version = "4.5.*"`,
+	} {
+		if !strings.Contains(output, want) {
+			t.Errorf("value missing from round-trip: %q\nfull output:\n%s", want, output)
+		}
+	}
+}
+
+func TestTomlKeepsAutovivifiedTable(t *testing.T) {
+	scenario := formatScenario{
+		description: "Encode: table created by an expression is still emitted",
+		input:       "a = 1\n\n[b]\nx = 1\n",
+		expression:  ".newtbl.x = 1",
+		expected:    "a = 1\n\n[b]\nx = 1\n\n[newtbl]\nx = 1\n",
+	}
+
+	test.AssertResultWithContext(t, scenario.expected, mustProcessFormatScenario(scenario, NewTomlDecoder(), NewTomlEncoder()), scenario.description)
+}
+
+func TestTomlKeepsAutovivifiedSubTable(t *testing.T) {
+	scenario := formatScenario{
+		description: "Encode: sub-table created by an expression is still emitted",
+		input:       "[b]\nx = 1\n",
+		expression:  ".b.c.z = 1",
+		expected:    "[b]\nx = 1\n\n[b.c]\nz = 1\n",
+	}
+
+	test.AssertResultWithContext(t, scenario.expected, mustProcessFormatScenario(scenario, NewTomlDecoder(), NewTomlEncoder()), scenario.description)
+}
+
+func TestTomlCustomTaggedMappingEmittedAsTable(t *testing.T) {
+	scenario := formatScenario{
+		description: "Encode: mapping with a custom tag is emitted as a table",
+		input:       "a: !thing\n  x: 1\n",
+		expected:    "[a]\nx = 1\n",
+	}
+
+	test.AssertResultWithContext(t, scenario.expected, mustProcessFormatScenario(scenario, NewYamlDecoder(ConfiguredYamlPreferences), NewTomlEncoder()), scenario.description)
+}
+
+func TestTomlExpressionAddedTableEmittedLast(t *testing.T) {
+	output := mustProcessFormatScenario(formatScenario{
+		description: "Encode: table added by an expression is emitted after all decoded tables",
+		input:       "[b]\nx = 1\n\n[c]\ny = 2\n\n[d]\nw = 3\n",
+		expression:  `. * {"extra": {"k": 1}}`,
+	}, NewTomlDecoder(), NewTomlEncoder())
+
+	got := tomlTableHeaders(output)
+	want := []string{"[b]", "[c]", "[d]", "[extra]"}
+	if !equalStringSlices(got, want) {
+		t.Errorf("expression-added table must be emitted last\n got: %v\nwant: %v\nfull output:\n%s", got, want, output)
+	}
+}
+
+func TestTomlImplicitParentKeepsChildOrder(t *testing.T) {
+	output := mustProcessFormatScenario(formatScenario{
+		description: "Encode: children of an attribute-less parent keep their content order",
+		input:       "a:\n  y:\n    z: 2\n  x:\n    - k: 1\n",
+	}, NewYamlDecoder(ConfiguredYamlPreferences), NewTomlEncoder())
+
+	got := tomlTableHeaders(output)
+	want := []string{"[a.y]", "[[a.x]]"}
+	if !equalStringSlices(got, want) {
+		t.Errorf("implicit parent must emit children in content order\n got: %v\nwant: %v\nfull output:\n%s", got, want, output)
+	}
+}
+
+func TestTomlArrayTableEntrySubTablesStayInRegion(t *testing.T) {
+	scenario := formatScenario{
+		description: "Encode: sub-tables of array-of-tables elements stay after their own element header",
+		input:       "[[a]]\nx = 1\n\n[a.b]\ny = 2\n\n[[a]]\nx = 2\n\n[a.b]\ny = 3\n",
+		expected:    "[[a]]\nx = 1\n\n[a.b]\ny = 2\n[[a]]\nx = 2\n\n[a.b]\ny = 3\n",
+	}
+
+	test.AssertResultWithContext(t, scenario.expected, mustProcessFormatScenario(scenario, NewTomlDecoder(), NewTomlEncoder()), scenario.description)
+}
+
+func TestTomlNestedArrayTableStaysInEntryRegion(t *testing.T) {
+	scenario := formatScenario{
+		description: "Encode: nested array-of-tables stay after their parent element header",
+		input:       "[[a]]\nx = 1\n\n[[a.b]]\nk = 1\n\n[[a]]\nx = 2\n\n[[a.b]]\nk = 2\n",
+		expected:    "[[a]]\nx = 1\n[[a.b]]\nk = 1\n[[a]]\nx = 2\n[[a.b]]\nk = 2\n",
+	}
+
+	test.AssertResultWithContext(t, scenario.expected, mustProcessFormatScenario(scenario, NewTomlDecoder(), NewTomlEncoder()), scenario.description)
+}
+
+func TestTomlToHclKeepsBlockLabels(t *testing.T) {
+	scenario := formatScenario{
+		description: "TOML to HCL: tables still encode as labelled blocks",
+		input:       "[a]\n[a.b]\nx = 1\n[a.c]\ny = 2\n",
+		expected:    "a \"b\" {\n  x = 1\n}\na \"c\" {\n  y = 2\n}\n",
+	}
+
+	test.AssertResultWithContext(t, scenario.expected, mustProcessFormatScenario(scenario, NewTomlDecoder(), NewHclEncoder(ConfiguredHclPreferences)), scenario.description)
+}
+
 // TestTomlColourization tests that colourization correctly distinguishes
 // between table section headers and inline arrays
 func TestTomlColourization(t *testing.T) {

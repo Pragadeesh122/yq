@@ -6,13 +6,17 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"math"
+	"sort"
 	"strings"
 
 	"github.com/fatih/color"
 )
 
 type tomlEncoder struct {
-	wroteRootAttr bool // Track if we wrote root-level attributes before tables
+	wroteRootAttr bool       // Track if we wrote root-level attributes before tables
+	units         []tomlUnit // Collected table / array-of-table sections awaiting emission
+	preorder      int        // DFS discovery counter used as a stable sort tie-breaker
 	prefs         TomlPreferences
 }
 
@@ -125,8 +129,124 @@ func (te *tomlEncoder) formatScalar(node *CandidateNode) string {
 	}
 }
 
+// tomlUnit is a single emit-able TOML section: either a `[table]` header backed
+// by a mapping node, or an `[[array]]` header backed by a sequence node. The
+// encoder collects units up front, sorts them by the definition order the
+// decoder recorded on the entry's key node (issue #2853), and only then writes
+// them so that tables and sub-tables come out in document order rather than
+// collapsed into their parent.
+//
+// Units nested inside an array-of-tables element cannot take part in that
+// global sort: a `[a.b]` header binds to the most recently declared `[[a]]`
+// header, so hoisting it out of its element's region would silently re-attach
+// (or lose) its data. Those units are kept per element in entrySubs and are
+// written inline, right after their element's `[[a]]` header and attributes.
+type tomlUnit struct {
+	path        []string
+	node        *CandidateNode
+	order       int
+	preorder    int
+	isArray     bool
+	blankBefore bool // array of tables that follows the blank-line-before rule (root / transparent)
+	entrySubs   [][]tomlUnit
+}
+
+// tomlUnitUnordered is the sort key of a unit whose entry key carries no
+// decoder-assigned definition order: tables added by an expression, or trees
+// coming from other formats (YAML / JSON input). Unordered units sort after
+// every decoded table, and among themselves in tree order.
+const tomlUnitUnordered = math.MaxInt
+
+// hasTomlAttrs reports whether a mapping emits any attributes directly under its
+// own header (scalars, inline tables, or non-array-of-tables sequences). A
+// mapping with none of these is an implicit parent whose own header is omitted.
+func hasTomlAttrs(m *CandidateNode) bool {
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		v := m.Content[i+1]
+		if v.Kind == ScalarNode && v.Tag != "!!null" {
+			return true
+		}
+		if v.Kind == MappingNode && v.EncodeHint == EncodeHintInline {
+			return true
+		}
+		if v.Kind == SequenceNode && !isTomlArrayOfTables(v) {
+			return true
+		}
+	}
+	return false
+}
+
+// minTomlOrder returns the earliest table definition order recorded anywhere
+// inside m (on the keys of its sub-table mappings and array-of-tables entries,
+// recursively). Returns -1 if nothing is tagged, which happens for trees not
+// produced by the TOML decoder.
+func minTomlOrder(m *CandidateNode) int {
+	if m == nil {
+		return -1
+	}
+	minOrder := -1
+	consider := func(candidate int) {
+		if candidate >= 0 && (minOrder < 0 || candidate < minOrder) {
+			minOrder = candidate
+		}
+	}
+	considerPair := func(keyNode, v *CandidateNode) {
+		consider(tomlKeyDefinitionOrder(keyNode))
+		switch v.Kind {
+		case MappingNode:
+			if v.EncodeHint != EncodeHintInline {
+				consider(minTomlOrder(v))
+			}
+		case SequenceNode:
+			if isTomlArrayOfTables(v) {
+				consider(minTomlOrder(v))
+			}
+		}
+	}
+	switch m.Kind {
+	case MappingNode:
+		for i := 0; i+1 < len(m.Content); i += 2 {
+			considerPair(m.Content[i], m.Content[i+1])
+		}
+	case SequenceNode:
+		for _, it := range m.Content {
+			if it.Kind == MappingNode {
+				consider(minTomlOrder(it))
+			}
+		}
+	}
+	return minOrder
+}
+
+// tomlUnitOrder resolves the sort order for a collected unit: the definition
+// order recorded on the entry's key node when present, otherwise the earliest
+// order of any table nested inside it, and finally tomlUnitUnordered so that
+// untagged units sort last (in tree order) instead of being hoisted ahead of
+// decoded tables.
+func tomlUnitOrder(keyNode *CandidateNode, node *CandidateNode) int {
+	if order := tomlKeyDefinitionOrder(keyNode); order >= 0 {
+		return order
+	}
+	if order := minTomlOrder(node); order >= 0 {
+		return order
+	}
+	return tomlUnitUnordered
+}
+
+// makeTomlUnit fills in the sort metadata of a collected unit: its definition
+// order (resolved from the owning key node) and a tree-discovery (preorder)
+// counter used as a stable tie-breaker.
+func (te *tomlEncoder) makeTomlUnit(keyNode *CandidateNode, unit tomlUnit) tomlUnit {
+	unit.order = tomlUnitOrder(keyNode, unit.node)
+	unit.preorder = te.preorder
+	te.preorder++
+	return unit
+}
+
 func (te *tomlEncoder) encodeRootMapping(w io.Writer, node *CandidateNode) error {
 	te.wroteRootAttr = false // Reset state
+	te.units = te.units[:0]  // Reset the collected table sections
+	te.preorder = 0
 
 	// Write root head comment if present (at the very beginning, no leading blank line)
 	if node.HeadComment != "" {
@@ -135,7 +255,9 @@ func (te *tomlEncoder) encodeRootMapping(w io.Writer, node *CandidateNode) error
 		}
 	}
 
-	for i := 0; i < len(node.Content); i += 2 {
+	// Root-level attributes (scalars and non-array-of-tables sequences) always
+	// precede every table header, so emit them first in document order.
+	for i := 0; i+1 < len(node.Content); i += 2 {
 		keyNode := node.Content[i]
 		valNode := node.Content[i+1]
 		if isTomlAttribute(valNode) {
@@ -145,35 +267,58 @@ func (te *tomlEncoder) encodeRootMapping(w io.Writer, node *CandidateNode) error
 		}
 	}
 
-	for i := 0; i < len(node.Content); i += 2 {
+	// Collect every table / array-of-tables section, then emit them in definition
+	// order. This is what keeps a sub-table declared after intervening siblings
+	// (e.g. [dependencies.clap] after [target.*]) from being hoisted up under its
+	// parent. Inline tables in this position are written in place (they are key =
+	// { ... } attributes rendered after the plain attributes, as historically).
+	for i := 0; i+1 < len(node.Content); i += 2 {
 		keyNode := node.Content[i]
 		valNode := node.Content[i+1]
-		if !isTomlAttribute(valNode) {
-			if err := te.encodeTopLevelEntry(w, []string{keyNode.Value}, valNode); err != nil {
+		if isTomlAttribute(valNode) {
+			continue
+		}
+		if valNode.Kind == MappingNode && valNode.EncodeHint == EncodeHintInline {
+			if err := te.writeInlineTableAttribute(w, keyNode.Value, valNode); err != nil {
 				return err
 			}
+			continue
 		}
+		units, err := te.collectRootEntry(keyNode, []string{keyNode.Value}, valNode)
+		if err != nil {
+			return err
+		}
+		te.units = append(te.units, units...)
+	}
+
+	if err := te.emitUnits(w); err != nil {
+		return err
 	}
 	return nil
 }
 
-// encodeTopLevelEntry encodes a key/value at the root, dispatching to attribute, table, or array-of-tables
+// encodeTopLevelEntry encodes a key/value at the root during the attribute
+// pass: scalars, arrays, inline tables, and (historically) any root sequence
+// whose elements are all mappings, which is written in place as an
+// [[array-of-tables]] section.
 func (te *tomlEncoder) encodeTopLevelEntry(w io.Writer, path []string, node *CandidateNode) error {
 	if len(path) == 0 {
 		return fmt.Errorf("cannot encode TOML entry with empty path")
 	}
 
+	key := path[len(path)-1]
 	switch node.Kind {
 	case ScalarNode:
-		// key = value
-		return te.writeAttribute(w, path[len(path)-1], node)
+		return te.writeAttribute(w, key, node)
 	case SequenceNode:
-		// Empty arrays should be encoded as [] attributes
 		if len(node.Content) == 0 {
-			return te.writeArrayAttribute(w, path[len(path)-1], node)
+			return te.writeArrayAttribute(w, key, node)
 		}
-
-		// If all items are mappings => array of tables; else => array attribute
+		// A root-level sequence whose elements are all mappings is emitted as an
+		// array of tables in place (this mirrors the historical root dispatch,
+		// which treated every all-mapping sequence — including inline-table
+		// elements — as a [[array]], unlike the narrower isTomlArrayOfTables used
+		// for nested arrays).
 		allMaps := true
 		for _, it := range node.Content {
 			if it.Kind != MappingNode {
@@ -182,38 +327,36 @@ func (te *tomlEncoder) encodeTopLevelEntry(w io.Writer, path []string, node *Can
 			}
 		}
 		if allMaps {
-			key := path[len(path)-1]
-			quotedKey := tomlKey(key)
-			if te.wroteRootAttr {
-				if _, err := w.Write([]byte("\n")); err != nil {
-					return err
-				}
-				te.wroteRootAttr = false
-			}
-			for _, it := range node.Content {
-				if _, err := w.Write([]byte("[[" + quotedKey + "]]\n")); err != nil {
-					return err
-				}
-				if err := te.encodeMappingBodyWithPath(w, []string{key}, it); err != nil {
-					return err
-				}
-			}
-			return nil
+			unit := te.makeTomlUnit(nil, tomlUnit{path: path, node: node, isArray: true, blankBefore: true})
+			unit.entrySubs = te.collectEntrySubs(path, node)
+			return te.emitAotUnit(w, unit)
 		}
-		// Regular array attribute
-		return te.writeArrayAttribute(w, path[len(path)-1], node)
+		return te.writeArrayAttribute(w, key, node)
 	case MappingNode:
-		// Use inline table syntax only for nodes explicitly marked as TOML inline tables.
-		// YAML flow-style mappings are not treated as inline tables; the FlowStyle attribute
-		// is a YAML-specific rendering hint and should not affect TOML output. This ensures
-		// that auto-detected JSON input (parsed as YAML flow style) produces readable table
-		// sections, consistent with explicitly parsed JSON input.
 		if node.EncodeHint == EncodeHintInline {
-			return te.writeInlineTableAttribute(w, path[len(path)-1], node)
+			return te.writeInlineTableAttribute(w, key, node)
 		}
-		return te.encodeSeparateMapping(w, path, node)
+		te.units = append(te.units, te.collectMappingUnits(nil, path, node)...)
+		return nil
 	default:
 		return fmt.Errorf("unsupported node kind for TOML: %v", node.Kind)
+	}
+}
+
+// collectRootEntry collects a non-attribute root-level value (a separate
+// mapping or an array of tables) into units awaiting definition-ordered
+// emission.
+func (te *tomlEncoder) collectRootEntry(keyNode *CandidateNode, path []string, node *CandidateNode) ([]tomlUnit, error) {
+	switch node.Kind {
+	case SequenceNode:
+		if isTomlArrayOfTables(node) {
+			return te.collectArrayUnit(keyNode, path, node, true), nil
+		}
+		return nil, fmt.Errorf("unexpected array at root table position")
+	case MappingNode:
+		return te.collectMappingUnits(keyNode, path, node), nil
+	default:
+		return nil, fmt.Errorf("unsupported node kind for TOML: %v", node.Kind)
 	}
 }
 
@@ -509,78 +652,166 @@ func (te *tomlEncoder) writeTableHeader(w io.Writer, path []string, m *Candidate
 	return err
 }
 
-// encodeSeparateMapping handles a mapping that should be encoded as table sections.
-// It emits the table header for this mapping if it has any content, then processes children.
-func (te *tomlEncoder) encodeSeparateMapping(w io.Writer, path []string, m *CandidateNode) error {
-	// Check if this mapping has any non-mapping, non-array-of-tables children (i.e., attributes).
-	// Inline mapping children also count as attributes since they render as key = { ... }.
-	hasAttrs := false
-	for i := 0; i < len(m.Content); i += 2 {
-		v := m.Content[i+1]
-		if v.Kind == ScalarNode && v.Tag != "!!null" {
-			hasAttrs = true
-			break
-		}
-		if v.Kind == MappingNode && v.EncodeHint == EncodeHintInline {
-			hasAttrs = true
-			break
-		}
-		if v.Kind == SequenceNode {
-			if !isTomlArrayOfTables(v) {
-				hasAttrs = true
-				break
+// collectMappingUnits collects the units for a mapping reached at path: either
+// a single table unit for this mapping (when it has attributes or is empty),
+// or, for an implicit parent with no own attributes, the units of its children
+// in place of its own. keyNode is the mapping key owning this node, which may
+// carry the decoder-assigned definition order.
+func (te *tomlEncoder) collectMappingUnits(keyNode *CandidateNode, path []string, m *CandidateNode) []tomlUnit {
+	if hasTomlAttrs(m) || len(m.Content) == 0 {
+		unit := te.makeTomlUnit(keyNode, tomlUnit{path: path, node: m})
+		// Arrays declared directly under this table are body arrays and never take
+		// a leading blank line (matching the historical body layout).
+		return append([]tomlUnit{unit}, te.collectChildren(path, m, tomlChildrenArraysFirst)...)
+	}
+	return te.collectChildren(path, m, tomlChildrenContentOrder)
+}
+
+// tomlChildLayout describes how the table / array-of-table sections nested
+// directly under a mapping were historically emitted, and therefore how they
+// are collected.
+type tomlChildLayout int
+
+const (
+	// tomlChildrenContentOrder walks an implicit parent's children in content
+	// order, interleaving [[arrays]] and [sub-tables] as they appear in the tree
+	// (the historical recursive-descent layout for attribute-less mappings).
+	tomlChildrenContentOrder tomlChildLayout = iota
+	// tomlChildrenArraysFirst walks a table body: array-of-table sections are
+	// collected before any sub-table sections (the historical table-body layout,
+	// attributes first, then [[arrays]], then [sub-tables]).
+	tomlChildrenArraysFirst
+)
+
+// collectChildren collects the table and array-of-table units nested directly
+// under m. Attributes are skipped because they are written with the owning
+// unit's header.
+func (te *tomlEncoder) collectChildren(path []string, m *CandidateNode, layout tomlChildLayout) []tomlUnit {
+	var units []tomlUnit
+	if layout == tomlChildrenArraysFirst {
+		for i := 0; i+1 < len(m.Content); i += 2 {
+			k := m.Content[i]
+			v := m.Content[i+1]
+			if v.Kind == SequenceNode && isTomlArrayOfTables(v) {
+				units = append(units, te.collectArrayUnit(k, append(append([]string{}, path...), k.Value), v, false)...)
 			}
 		}
+		for i := 0; i+1 < len(m.Content); i += 2 {
+			k := m.Content[i]
+			v := m.Content[i+1]
+			if v.Kind == MappingNode && v.EncodeHint != EncodeHintInline {
+				units = append(units, te.collectMappingUnits(k, append(append([]string{}, path...), k.Value), v)...)
+			}
+		}
+		return units
 	}
 
-	// If there are attributes or if the mapping is empty, emit the table header
-	if hasAttrs || len(m.Content) == 0 {
-		if err := te.writeTableHeader(w, path, m); err != nil {
-			return err
-		}
-		if err := te.encodeMappingBodyWithPath(w, path, m); err != nil {
-			return err
-		}
-		return nil
-	}
-
-	// No attributes, just nested table structures - process children recursively
-	for i := 0; i < len(m.Content); i += 2 {
-		k := m.Content[i].Value
+	// Implicit parent: a single pass in content order. Arrays found here follow
+	// the "blank line before [[array]]" rule (matching the historical layout for
+	// attribute-less mappings).
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		k := m.Content[i]
 		v := m.Content[i+1]
-		switch v.Kind {
-		case MappingNode:
-			newPath := append(append([]string{}, path...), k)
-			if err := te.encodeSeparateMapping(w, newPath, v); err != nil {
-				return err
-			}
-		case SequenceNode:
-			// If sequence of maps, emit [[path.k]] per element
-			if isTomlArrayOfTables(v) {
-				key := tomlDottedKey(append(append([]string{}, path...), k))
-				if te.wroteRootAttr {
-					if _, err := w.Write([]byte("\n")); err != nil {
-						return err
-					}
-					te.wroteRootAttr = false
-				}
-				for _, it := range v.Content {
-					if _, err := w.Write([]byte("[[" + key + "]]\n")); err != nil {
-						return err
-					}
-					if err := te.encodeMappingBodyWithPath(w, append(append([]string{}, path...), k), it); err != nil {
-						return err
-					}
-				}
-			} else {
-				// Regular array attribute under the current table path
-				if err := te.writeArrayAttribute(w, k, v); err != nil {
-					return err
-				}
-			}
-		case ScalarNode:
-			// Attributes directly under the current table path
-			if err := te.writeAttribute(w, k, v); err != nil {
+		switch {
+		case v.Kind == SequenceNode && isTomlArrayOfTables(v):
+			units = append(units, te.collectArrayUnit(k, append(append([]string{}, path...), k.Value), v, true)...)
+		case v.Kind == MappingNode && v.EncodeHint != EncodeHintInline:
+			units = append(units, te.collectMappingUnits(k, append(append([]string{}, path...), k.Value), v)...)
+		}
+	}
+	return units
+}
+
+// collectArrayUnit collects an array-of-tables section together with the units
+// declared inside each of its elements. The element units stay with the array
+// unit (they are emitted per element by emitAotUnit): [[a]] headers consume
+// following [a.b] sections positionally, so those sections must never be
+// re-sorted past the element they belong to.
+func (te *tomlEncoder) collectArrayUnit(keyNode *CandidateNode, path []string, seq *CandidateNode, blankBefore bool) []tomlUnit {
+	unit := te.makeTomlUnit(keyNode, tomlUnit{path: path, node: seq, isArray: true, blankBefore: blankBefore})
+	unit.entrySubs = te.collectEntrySubs(path, seq)
+	return []tomlUnit{unit}
+}
+
+// collectEntrySubs collects the units nested inside each element of an
+// array-of-tables. Units inside an element follow the no-blank body rule.
+func (te *tomlEncoder) collectEntrySubs(path []string, seq *CandidateNode) [][]tomlUnit {
+	subs := make([][]tomlUnit, len(seq.Content))
+	for i, entry := range seq.Content {
+		if entry.Kind == MappingNode {
+			subs[i] = te.collectChildren(path, entry, tomlChildrenArraysFirst)
+		}
+	}
+	return subs
+}
+
+// emitUnits sorts the collected sections by the definition order the decoder
+// recorded and writes them. The sort keeps tree (preorder) position as the
+// tie-breaker, so trees without decoder-assigned ordering (e.g. YAML / JSON
+// input, or tables added by an expression) keep the previous tree-order output
+// byte for byte, and unordered tables are emitted after all decoded tables.
+func (te *tomlEncoder) emitUnits(w io.Writer) error {
+	return te.emitRegion(w, te.units)
+}
+
+// emitRegion sorts a set of units by definition order and emits them. It is
+// used both for the top-level queue and for the units nested inside each
+// array-of-tables element.
+func (te *tomlEncoder) emitRegion(w io.Writer, units []tomlUnit) error {
+	sort.SliceStable(units, func(i, j int) bool {
+		if units[i].order != units[j].order {
+			return units[i].order < units[j].order
+		}
+		return units[i].preorder < units[j].preorder
+	})
+
+	for _, unit := range units {
+		var err error
+		if unit.isArray {
+			err = te.emitAotUnit(w, unit)
+		} else {
+			// Every collected non-array unit is a separate (non-inline) mapping:
+			// collection is gated on the node kind, exactly like the historical
+			// encodeSeparateMapping, which emitted such mappings regardless of tag.
+			err = te.emitTableUnit(w, unit)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// emitTableUnit writes a single `[a.b.c]` header plus its own attributes. Child
+// sub-tables and nested arrays were collected as separate units and are emitted
+// from the sorted queue.
+func (te *tomlEncoder) emitTableUnit(w io.Writer, unit tomlUnit) error {
+	if err := te.writeTableHeader(w, unit.path, unit.node); err != nil {
+		return err
+	}
+	return te.emitBodyAttrs(w, unit.node)
+}
+
+// emitAotUnit writes one `[[a.b.c]]` header per array element, that element's
+// own attributes, and then the units nested inside that element (kept in
+// element order so sub-table sections bind to the right array entry).
+func (te *tomlEncoder) emitAotUnit(w io.Writer, unit tomlUnit) error {
+	dotted := tomlDottedKey(unit.path)
+	if unit.blankBefore && te.wroteRootAttr {
+		if _, err := w.Write([]byte("\n")); err != nil {
+			return err
+		}
+		te.wroteRootAttr = false
+	}
+	for i, it := range unit.node.Content {
+		if _, err := w.Write([]byte("[[" + dotted + "]]\n")); err != nil {
+			return err
+		}
+		if err := te.emitBodyAttrs(w, it); err != nil {
+			return err
+		}
+		if i < len(unit.entrySubs) {
+			if err := te.emitRegion(w, unit.entrySubs[i]); err != nil {
 				return err
 			}
 		}
@@ -588,9 +819,9 @@ func (te *tomlEncoder) encodeSeparateMapping(w io.Writer, path []string, m *Cand
 	return nil
 }
 
-// encodeMappingBodyWithPath encodes attributes and nested arrays of tables using full dotted path context
-func (te *tomlEncoder) encodeMappingBodyWithPath(w io.Writer, path []string, m *CandidateNode) error {
-	// First, attributes (scalars, inline mappings, and non-map arrays)
+// emitBodyAttrs writes the direct attributes of a mapping: scalars, inline tables
+// and non-array-of-tables sequences. Sub-tables are handled by the unit queue.
+func (te *tomlEncoder) emitBodyAttrs(w io.Writer, m *CandidateNode) error {
 	for i := 0; i < len(m.Content); i += 2 {
 		k := m.Content[i].Value
 		v := m.Content[i+1]
@@ -610,38 +841,6 @@ func (te *tomlEncoder) encodeMappingBodyWithPath(w io.Writer, path []string, m *
 				if err := te.writeArrayAttribute(w, k, v); err != nil {
 					return err
 				}
-			}
-		}
-	}
-
-	// Then, nested arrays of tables with full path
-	for i := 0; i < len(m.Content); i += 2 {
-		k := m.Content[i].Value
-		v := m.Content[i+1]
-		if v.Kind == SequenceNode {
-			if isTomlArrayOfTables(v) {
-				dotted := tomlDottedKey(append(append([]string{}, path...), k))
-				for _, it := range v.Content {
-					if _, err := w.Write([]byte("[[" + dotted + "]]\n")); err != nil {
-						return err
-					}
-					if err := te.encodeMappingBodyWithPath(w, append(append([]string{}, path...), k), it); err != nil {
-						return err
-					}
-				}
-			}
-		}
-	}
-
-	// Finally, child mappings: inline-hint ones were emitted above as attributes,
-	// while all others are emitted as separate sub-table sections.
-	for i := 0; i < len(m.Content); i += 2 {
-		k := m.Content[i].Value
-		v := m.Content[i+1]
-		if v.Kind == MappingNode && v.EncodeHint != EncodeHintInline {
-			subPath := append(append([]string{}, path...), k)
-			if err := te.encodeSeparateMapping(w, subPath, v); err != nil {
-				return err
 			}
 		}
 	}

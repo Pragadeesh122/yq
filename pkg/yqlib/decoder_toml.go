@@ -21,6 +21,7 @@ type tomlDecoder struct {
 	rootMap          *CandidateNode
 	pendingComments  []string // Head comments collected from Comment nodes
 	firstContentSeen bool     // Track if we've processed the first non-comment node
+	tableOrder       int      // Definition-order counter for table / array-table headers
 }
 
 func NewTomlDecoder() Decoder {
@@ -44,8 +45,75 @@ func (dec *tomlDecoder) Init(reader io.Reader) error {
 	}
 	dec.pendingComments = make([]string, 0)
 	dec.firstContentSeen = false
+	dec.tableOrder = 0
 	dec.finished = false
 	return nil
+}
+
+// tomlOrderTagBase is the EncodeHint value from which the mapping KEY node of
+// a table / array-of-tables entry stores its TOML definition order. The order
+// lives on the key node, not the value node: the value node's EncodeHint is
+// reserved for the inline / separate-block representation hints shared with
+// other format encoders (e.g. the HCL encoder matches EncodeHintSeparateBlock
+// on value nodes), while no encoder other than TOML inspects key nodes. The
+// TOML encoder reads the order back out of the key node to re-emit table
+// sections in the order the document defined them (issue #2853) instead of
+// collapsing every sub-table under its parent.
+const tomlOrderTagBase = EncodeHint(8)
+
+// tomlKeyDefinitionOrder returns the TOML definition order recorded on a
+// mapping key node, or -1 when the key carries no order (e.g. trees built by
+// the YAML / JSON decoders, or tables added by an expression).
+func tomlKeyDefinitionOrder(keyNode *CandidateNode) int {
+	if keyNode != nil && keyNode.EncodeHint >= tomlOrderTagBase {
+		return int(keyNode.EncodeHint - tomlOrderTagBase)
+	}
+	return -1
+}
+
+// nextTableOrder returns the next definition-order value for a table header and
+// advances the counter. Headers are processed in document order, so the
+// returned values match the order the headers appear in the source.
+func (dec *tomlDecoder) nextTableOrder() int {
+	order := dec.tableOrder
+	dec.tableOrder++
+	return order
+}
+
+// recordTableOrder tags the mapping key node of the entry reached by path with
+// the definition order of its header, so the encoder can restore document
+// order later. A key that already carries an order keeps the first one, so
+// repeated [[path]] declarations (or re-declared tables) do not move the group.
+func (dec *tomlDecoder) recordTableOrder(c Context, path []interface{}, order int) {
+	valueNode := dec.nodeAtPath(c, path)
+	if valueNode == nil {
+		return
+	}
+	if valueNode.Key == nil {
+		log.Debugf("toml: no key node for table path %v, definition order not recorded", path)
+		return
+	}
+	if tomlKeyDefinitionOrder(valueNode.Key) >= 0 {
+		return
+	}
+	valueNode.Key.EncodeHint = tomlOrderTagBase + EncodeHint(order)
+}
+
+// nodeAtPath returns the single node reached by path without creating
+// anything, or nil when the traversal fails or is ambiguous (nil failures are
+// logged, and the table simply degrades to tree order on output).
+func (dec *tomlDecoder) nodeAtPath(c Context, path []interface{}) *CandidateNode {
+	readOp := createTraversalTree(path, traversePreferences{DontAutoCreate: true, DontFollowAlias: true}, false)
+	resultContext, err := dec.d.GetMatchingNodes(c, readOp)
+	if err != nil {
+		log.Debugf("toml: could not traverse to %v: %v", path, err)
+		return nil
+	}
+	if resultContext.MatchingNodes == nil || resultContext.MatchingNodes.Len() != 1 {
+		log.Debugf("toml: path %v did not resolve to a single node, definition order not recorded", path)
+		return nil
+	}
+	return resultContext.MatchingNodes.Front().Value.(*CandidateNode)
 }
 
 func (dec *tomlDecoder) attachOrphanedCommentsToNode(tableNodeValue *CandidateNode) {
@@ -356,6 +424,8 @@ func (dec *tomlDecoder) processTable(currentNode *toml.Node) (bool, error) {
 		EncodeHint: EncodeHintSeparateBlock,
 	}
 
+	tableOrder := dec.nextTableOrder()
+
 	// Attach pending head comments to the table
 	if len(dec.pendingComments) > 0 {
 		tableNodeValue.HeadComment = strings.Join(dec.pendingComments, "\n")
@@ -403,6 +473,7 @@ func (dec *tomlDecoder) processTable(currentNode *toml.Node) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	dec.recordTableOrder(c, fullPath, tableOrder)
 	return runAgainstCurrentExp, nil
 }
 
@@ -445,6 +516,8 @@ func (dec *tomlDecoder) processArrayTable(currentNode *toml.Node) (bool, error) 
 	// need to use the array append exp to add another entry to
 	// this array: fullpath += [ thing ]
 	hasValue := dec.parser.NextExpression()
+
+	tableOrder := dec.nextTableOrder()
 
 	tableNodeValue := &CandidateNode{
 		Kind:       MappingNode,
@@ -508,6 +581,9 @@ func (dec *tomlDecoder) processArrayTable(currentNode *toml.Node) (bool, error) 
 
 	// += function
 	err = dec.arrayAppend(c, fullPath, tableNodeValue)
+	if err == nil {
+		dec.recordTableOrder(c, fullPath, tableOrder)
+	}
 
 	return runAgainstCurrentExp, err
 }
